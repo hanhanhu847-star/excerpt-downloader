@@ -72,12 +72,16 @@ def inspect_file(p, ffprobe=None):
     else: raise ValueError('不是受支持的媒体文件')
     return {'bytes':p.stat().st_size,'sha256':sha256(p),'actual':actual}
 
-def store_file(p,root,base,ident,digest):
+def store_file(p,root,base,ident,digest,*,bili_title=None):
     """Reserve names across worker processes and support another destination drive."""
     suffix=p.suffix
     for collision in range(10000):
         tail='' if collision==0 else '_'+safe_name(ident,30)+(f'_{collision}' if collision>1 else '')
-        dst=root/(base+tail+suffix)
+        if bili_title is not None:
+            from bili_names import bili_video_stem
+            number='' if collision==0 else f'_{collision+1:02d}'
+            dst=root/(bili_video_stem(bili_title,TASK['url'],root,suffix+'.archive.json',number)+suffix)
+        else:dst=root/(base+tail+suffix)
         if dst.exists():
             if sha256(dst)==digest:
                 p.unlink(); return dst
@@ -149,7 +153,9 @@ def commit(p: Path, title, author, date, ident, num_index='', suffix='', selecte
         fps_label=f'{actual["fps"]:.3f}'.rstrip('0').rstrip('.')
         base+=f'（{fps_label}帧）'
     digest=verified['sha256']
-    dst=store_file(p,root,base,ident,digest)
+    if site=='bilibili' and p.suffix.lower() in VIDEO_EXT:
+        dst=store_file(p,root,base,ident,digest,bili_title=title)
+    else:dst=store_file(p,root,base,ident,digest)
     record={'path':str(dst),'bytes':dst.stat().st_size,'sha256':digest,'actual':actual,
             'destination_root':str(Path(TASK['root']).resolve()),
             'source':TASK['url'], 'source_title':title,'display_title':clean_title,'author':author,
@@ -249,13 +255,17 @@ def save_format(info,v,audio,title,author,date,serial,extlabel):
 def video_page():
     import yt_dlp
     work=Path(TASK['work']); o=opts(work)
-    with yt_dlp.YoutubeDL(o) as ydl: info=ydl.extract_info(TASK['url'],download=False)
+    from bili_ranges import capture_routes,apply_routes
+    with yt_dlp.YoutubeDL(o) as ydl:
+        routes=capture_routes(ydl) if not TASK.get('cookiefile') and not TASK.get('rate_kib') else {}
+        info=ydl.extract_info(TASK['url'],download=False)
     if not info: raise RuntimeError('没有提取到视频')
     if info.get('is_live'): raise RuntimeError('本版不自动录制直播，请使用已发布视频')
     if info.get('_type')=='playlist' or 'entries' in info:
         entries=[x for x in info.get('entries',[]) if x]
         if len(entries)!=1: raise RuntimeError('当前链接返回多个分P/视频，请打开具体分P链接后保存；不会擅自下载整个合集')
         info=entries[0]
+    if routes:apply_routes(info,routes)
     save_info(info)
 
 def gallery_page():

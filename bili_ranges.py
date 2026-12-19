@@ -3,15 +3,64 @@ from concurrent.futures import ThreadPoolExecutor,as_completed
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 import ctypes,hashlib,json,os,re,shutil,threading,time
 from core import atomic_json
-from yt_dlp.networking import Request
 
 MIN_BYTES=64*1024**2
 SPLIT_REMAINDER=32*1024**2
 def cdn(url):
-    u=urlsplit(url or '')
-    return u.scheme=='https' and u.port in (None,443) and not u.username and not u.password and any((u.hostname or '').endswith('.'+d) for d in ('bilivideo.com','bilivideo.cn'))
+    if not isinstance(url,str) or '\\' in url or any(ord(c)<33 or ord(c)==127 for c in url):
+        return False
+    try:
+        u=urlsplit(url)
+        return (u.scheme=='https' and u.port in (None,443) and not u.username and not u.password
+                and any((u.hostname or '').endswith('.'+d) for d in ('bilivideo.com','bilivideo.cn')))
+    except ValueError:
+        return False
+
+class Changed(Exception):pass
+class RouteRejected(Changed):pass
+
+class TrustedRedirect(HTTPRedirectHandler):
+    max_redirections=4
+    def redirect_request(self,req,fp,code,msg,headers,newurl):
+        if not cdn(newurl):raise RouteRejected('视频跳转到了未核验的媒体地址')
+        return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+def open_trusted(url,headers,timeout):
+    if not cdn(url):raise RouteRejected('视频媒体地址未通过核验')
+    safe={k:v for k,v in headers.items() if k.lower() in ('user-agent','referer','origin','range','if-range','accept-encoding')}
+    with_error=build_opener(ProxyHandler({}),TrustedRedirect())
+    r=with_error.open(Request(url,headers=safe),timeout=timeout)
+    if not cdn(r.geturl()):
+        r.close()
+        raise RouteRejected('视频媒体地址未通过核验')
+    return r
+
+def capture_routes(ydl):
+    """Keep only backup URLs supplied beside the exact selected DASH track."""
+    routes={}
+    ie=ydl.get_info_extractor('BiliBili')
+    parse=ie.extract_formats
+    def extract(play):
+        result=parse(play)
+        rows=((play or {}).get('dash') or {}).get('video') or []
+        for row in rows:
+            if not isinstance(row,dict):continue
+            url=row.get('baseUrl') or row.get('base_url') or row.get('url')
+            values=row.get('backupUrl') or row.get('backup_url') or []
+            if not cdn(url) or not isinstance(values,list):continue
+            k=(url,row.get('codecs'))
+            if k not in routes:routes[k]=tuple(dict.fromkeys(a for a in values if cdn(a) and a!=url))[:3]
+        return result
+    ie.extract_formats=extract
+    return routes
+
+def apply_routes(info,routes):
+    for track in info.get('formats') or []:
+        urls=routes.get((track.get('url'),track.get('vcodec')))
+        if urls:track['_bili_same_track_routes']=urls
 
 def eligible(task,info):
     return (task.get('site')=='bilibili' and not task.get('rate_kib') and not task.get('cookiefile')
@@ -32,8 +81,7 @@ def slot():
         if owner:release(h)
         if h:close(h)
 
-class Changed(Exception):pass
-def transfer(path,open_range,on_progress,min_size=MIN_BYTES,buffer=256*1024,adaptive=False):
+def transfer(path,open_range,on_progress,min_size=MIN_BYTES,buffer=256*1024,adaptive=False,route_key=None):
     """Return False only before accepting a representation; transport/access errors propagate."""
     path=Path(path)
     if path.exists() or Path(str(path)+'.part').exists():return False
@@ -42,7 +90,7 @@ def transfer(path,open_range,on_progress,min_size=MIN_BYTES,buffer=256*1024,adap
         if resp.status!=206 or not m or not re.fullmatch(r'"[^"\r\n]+"',tag) or resp.headers.get('Content-Encoding','identity').lower()!='identity':return False
         total=int(m[1])
         if total<min_size or resp.headers.get('Content-Length')!='1' or len(resp.read(2))!=1:return False
-    rid=hashlib.sha256(f'{tag}:{total}'.encode()).hexdigest()
+    rid=hashlib.sha256((f'{tag}:{total}'+(':'+route_key() if route_key else '')).encode()).hexdigest()
     folder=path.parent/(path.name+'.ranges')/rid
     folder.mkdir(parents=True,exist_ok=True)
     # Keep every byte of the starting single connection. Increase parallelism only
@@ -154,11 +202,33 @@ def attach(ydl,task,progress):
         if name!='-' and eligible(task,info) and ydl.params.get('proxy')=='' and not ydl.params.get('ratelimit'):
             with slot() as owned:
                 if owned:
+                    main=info['url']
+                    choices=tuple(dict.fromkeys((main,*(a for a in (info.get('_bili_same_track_routes') or ()) if cdn(a)))))[:4]
                     headers={**(info.get('http_headers') or {}),'Accept-Encoding':'identity'}
+                    timeout=ydl.params.get('socket_timeout') or 25
+                    chosen=None
+                    final_host=None
+                    rejected=False
                     def get(lo,hi,tag):
-                        r=ydl.urlopen(Request(info['url'],headers={**headers,'Range':f'bytes={lo}-{hi}',**({'If-Range':tag} if tag else {})}))
-                        if not cdn(r.url):r.close();raise Changed('媒体服务器地址变化，已停止')
-                        return r
-                    if transfer(name,get,progress,adaptive=True):return True,True
+                        nonlocal chosen, final_host, rejected
+                        req={**headers,'Range':f'bytes={lo}-{hi}',**({'If-Range':tag} if tag else {})}
+                        if chosen is not None:
+                            r=open_trusted(chosen,req,timeout)
+                            if urlsplit(r.geturl()).hostname!=final_host:
+                                r.close()
+                                raise RouteRejected('媒体线路在下载途中变化，已保留断点，未拼接')
+                            return r
+                        for url in choices:
+                            try:r=open_trusted(url,req,timeout)
+                            except RouteRejected:
+                                rejected=True
+                                continue
+                            chosen=url
+                            final_host=urlsplit(r.geturl()).hostname
+                            if chosen!=main:progress('主线路不受信任，已改用 B 站提供的同轨备用线路')
+                            return r
+                        raise RouteRejected('B 站媒体跳转地址未通过核验，且无可用的可信备用线路')
+                    if transfer(name,get,progress,adaptive=True,route_key=lambda:urlsplit(chosen).hostname+':'+final_host):return True,True
+                    if rejected:raise RouteRejected('B 站同轨备用线路未通过分段完整性核验')
         return original(name,info,*args,**kwargs)
     ydl.dl=dl

@@ -151,7 +151,11 @@ def video():
     if t.get('subtitles') and t['site']=='bilibili':
         opts['writesubtitles']=True  # Request manual tracks at metadata extraction only.
     with yt_dlp.YoutubeDL(opts) as ydl:
-        if t['site']=='bilibili':_reuse_bili_pages(ydl)
+        routes={}
+        if t['site']=='bilibili':
+            _reuse_bili_pages(ydl)
+            from bili_ranges import capture_routes
+            if not t.get('cookiefile') and not t.get('rate_kib'):routes=capture_routes(ydl)
         if t.get('vidara'):
             from vidara import extract
             info=extract(t,ydl,mw.emit)
@@ -177,6 +181,9 @@ def video():
                 serial=f'{index:03d}' if is_list else ''
                 mw.emit(f'处理视频 {index}：'+str(item.get('title',''))[:130])
                 if t.get('mode') not in ('text','images'):
+                    if routes:
+                        from bili_ranges import apply_routes
+                        apply_routes(item,routes)
                     mw.save_info(item,serial=serial)
                     if t.get('vidara') and not mw.RESULT['files']:break
                 blocked=next((f['error'] for f in mw.RESULT['failures'] if t['site']=='bilibili' and re.search(r'(?i)HTTP(?: Error)?[ :]+(?:401|403|412|429)\b',f.get('error',''))),None)
